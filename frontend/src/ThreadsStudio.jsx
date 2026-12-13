@@ -6,10 +6,27 @@ const PAGE_SIZE = 30;
 
 const STATUS_FILTERS = [
   { key: "all", label: "전체" },
-  { key: "fresh", label: "새 소재" },
+  { key: "fresh", label: "아직 안 쓴 소재" },
   { key: "drafted", label: "초안 있음" },
-  { key: "used", label: "사용함" },
+  { key: "written", label: "글 씀" },
 ];
+
+async function setWritten(topicId, written) {
+  const r = await fetch(`${API}/threads/topics/${topicId}/written`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ written }),
+  });
+  const d = await r.json();
+  if (!r.ok || d.error) throw new Error(d.error || "저장 실패");
+  return d;
+}
+
+const fmtTime = (ts) => {
+  if (!ts) return "";
+  const d = new Date(ts);
+  return isNaN(d) ? "" : d.toLocaleString("ko-KR", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
+};
 
 const useDebounce = (value, delay = 400) => {
   const [d, setD] = useState(value);
@@ -77,7 +94,7 @@ const btn = (bg, color = "#fff", disabled = false) => ({
 });
 
 // ─── 오른쪽: 소재 상세 ───────────────────────────
-function TopicWorkspace({ topicId, onChanged, onBack }) {
+function TopicWorkspace({ topicId, onChanged, onBack, listWritten }) {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [evidence, setEvidence] = useState(null);
@@ -89,6 +106,11 @@ function TopicWorkspace({ topicId, onChanged, onBack }) {
   const [direction, setDirection] = useState("");
   const [copied, setCopied] = useState(false);
   const [showJa, setShowJa] = useState(false);
+  const [myPost, setMyPost] = useState("");
+  const [savedPost, setSavedPost] = useState("");
+  const [savedAt, setSavedAt] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState("");
   const markRef = useRef(null);
 
   const findEvidence = useCallback(async (force = false) => {
@@ -114,6 +136,10 @@ function TopicWorkspace({ topicId, onChanged, onBack }) {
     setDraftError("");
     setDirection("");
     setShowJa(false);
+    setMyPost("");
+    setSavedPost("");
+    setSavedAt(null);
+    setSaveError("");
     fetch(`${API}/threads/topics/${topicId}`)
       .then(r => r.json())
       .then(d => {
@@ -122,12 +148,19 @@ function TopicWorkspace({ topicId, onChanged, onBack }) {
         setLoading(false);
         const t = d.topic;
         if (t?.thread_draft) setDraft(t.thread_draft);
+        if (t?.my_post) { setMyPost(t.my_post); setSavedPost(t.my_post); setSavedAt(t.my_post_updated_at); }
         if (t?.evidence_ko) setEvidence({ quote: t.evidence_ko, reason: t.evidence_reason });
         else if (t) findEvidence(false); // 근거가 없으면 바로 찾기
       })
       .catch(() => alive && setLoading(false));
     return () => { alive = false; };
   }, [topicId]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // 목록에서 체크를 바꾸면 오른쪽 화면에도 반영
+  useEffect(() => {
+    if (listWritten === undefined) return;
+    setData(d => (d?.topic && !!d.topic.written !== !!listWritten) ? { ...d, topic: { ...d.topic, written: listWritten } } : d);
+  }, [listWritten]);
 
   // 근거 부분으로 스크롤
   useEffect(() => {
@@ -161,11 +194,35 @@ function TopicWorkspace({ topicId, onChanged, onBack }) {
     }
   };
 
-  const toggleUsed = async () => {
-    const used = !data.topic.is_used;
-    await postJson(`${API}/topics/mark-used`, { ids: [data.topic.id], used });
-    setData(d => ({ ...d, topic: { ...d.topic, is_used: used } }));
-    onChanged?.();
+  const toggleWritten = async () => {
+    const written = !data.topic.written;
+    try {
+      await setWritten(data.topic.id, written);
+      setData(d => ({ ...d, topic: { ...d.topic, written } }));
+      onChanged?.();
+    } catch (e) {
+      alert("체크를 저장하지 못했습니다: " + e.message);
+    }
+  };
+
+  const saveMyPost = async () => {
+    setSaving(true);
+    setSaveError("");
+    try {
+      const r = await fetch(`${API}/threads/topics/${topicId}/my-post`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: myPost }),
+      });
+      const d = await r.json();
+      if (!r.ok || d.error) throw new Error(d.error || "저장 실패");
+      setSavedPost(d.my_post || "");
+      setSavedAt(d.my_post_updated_at);
+      onChanged?.();
+    } catch (e) {
+      setSaveError(e.message);
+    }
+    setSaving(false);
   };
 
   if (loading) return <div style={{ padding: 60, textAlign: "center", color: "#aaa" }}>불러오는 중...</div>;
@@ -190,9 +247,15 @@ function TopicWorkspace({ topicId, onChanged, onBack }) {
           {keywords.map(k => (
             <span key={k} style={{ padding: "2px 9px", background: "#f0f4ff", color: "#4a6cf7", borderRadius: 10, fontSize: 12 }}>{k}</span>
           ))}
-          <button onClick={toggleUsed} style={{ ...btn(t.is_used ? "#52c41a" : "#fff", t.is_used ? "#fff" : "#555"), marginLeft: "auto", padding: "5px 12px", fontSize: 12 }}>
-            {t.is_used ? "✓ 사용함" : "사용함으로 표시"}
-          </button>
+          <label style={{
+            marginLeft: "auto", display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer",
+            padding: "5px 12px", borderRadius: 8, fontSize: 13, fontWeight: 600,
+            border: t.written ? "1px solid #52c41a" : "1px solid #ddd",
+            background: t.written ? "#f6ffed" : "#fff", color: t.written ? "#389e0d" : "#555",
+          }}>
+            <input type="checkbox" checked={!!t.written} onChange={toggleWritten} />
+            스레드 글로 씀
+          </label>
         </div>
       </div>
 
@@ -307,10 +370,46 @@ function TopicWorkspace({ topicId, onChanged, onBack }) {
               </span>
             </div>
             <div style={{ fontSize: 12, color: "#aaa", marginTop: 6 }}>
-              여기서 고친 내용은 저장되지 않습니다. 복사해서 원장님 생각을 더해 완성해 주세요.
+              AI 샘플은 자동으로 저장됩니다. 고쳐 쓰신 글은 아래 "내가 쓴 글"에 저장하세요.
             </div>
           </>
         )}
+      </div>
+
+      {/* ④ 내가 쓴 글 */}
+      <div style={{ marginTop: 26 }}>
+        <SectionTitle num="4" right={draft && !myPost && (
+          <button onClick={() => setMyPost(draft)} style={{ ...btn("#fff", "#555"), padding: "4px 10px", fontSize: 12 }}>샘플 글 가져오기</button>
+        )}>내가 쓴 글</SectionTitle>
+        <textarea
+          value={myPost}
+          onChange={e => setMyPost(e.target.value)}
+          rows={10}
+          placeholder="원장님 생각을 담아 완성한 스레드 글을 여기에 적고 저장하세요."
+          style={{
+            width: "100%", boxSizing: "border-box", padding: "14px 16px", borderRadius: 10,
+            border: `1px solid ${[...myPost].length > THREADS_LIMIT ? "#ff7875" : "#ddd"}`, fontSize: 15, lineHeight: 1.75,
+            fontFamily: "inherit", resize: "vertical", outline: "none", background: "#fffdf7",
+          }}
+        />
+        <div style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 8, flexWrap: "wrap" }}>
+          <span style={{ fontSize: 12, color: [...myPost].length > THREADS_LIMIT ? "#d4380d" : "#888" }}>
+            {[...myPost].length} / {THREADS_LIMIT}자
+            {myPost !== savedPost
+              ? " · 저장 안 됨"
+              : savedAt ? ` · ${fmtTime(savedAt)} 저장됨` : ""}
+          </span>
+          <span style={{ marginLeft: "auto", display: "flex", gap: 6 }}>
+            {!t.written && savedPost && (
+              <button onClick={toggleWritten} style={btn("#fff", "#389e0d")}>글 씀으로 체크</button>
+            )}
+            <button onClick={saveMyPost} disabled={saving || myPost === savedPost}
+              style={btn("#1a2340", "#fff", saving || myPost === savedPost)}>
+              {saving ? "저장 중..." : "저장"}
+            </button>
+          </span>
+        </div>
+        {saveError && <div style={{ fontSize: 13, color: "#d4380d", marginTop: 6 }}>저장하지 못했습니다: {saveError}</div>}
       </div>
     </div>
   );
@@ -351,6 +450,19 @@ export default function ThreadsStudioTab() {
   }, [debounced, status, page, refreshKey]);
 
   const onChanged = useCallback(() => setRefreshKey(k => k + 1), []);
+
+  const toggleWrittenInList = async (e, t) => {
+    e.stopPropagation();
+    const written = !t.written;
+    setTopics(list => list.map(x => x.id === t.id ? { ...x, written } : x));
+    try {
+      await setWritten(t.id, written);
+      onChanged();
+    } catch (err) {
+      setTopics(list => list.map(x => x.id === t.id ? { ...x, written: !written } : x));
+      alert("체크를 저장하지 못했습니다: " + err.message);
+    }
+  };
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
 
   const list = (
@@ -396,16 +508,22 @@ export default function ThreadsStudioTab() {
                 background: active ? "#f0f4ff" : "#fff",
                 borderLeft: `3px solid ${active ? "#4a6cf7" : "transparent"}`,
               }}>
-              <div style={{ fontSize: 14, fontWeight: 600, color: t.is_used ? "#999" : "#1a1a1a", lineHeight: 1.45 }}>
-                {t.topic}
+              <div style={{ display: "flex", gap: 8, alignItems: "flex-start" }}>
+                <input type="checkbox" checked={!!t.written} title="스레드 글로 씀"
+                  onClick={e => toggleWrittenInList(e, t)} onChange={() => {}}
+                  style={{ marginTop: 3, flexShrink: 0, cursor: "pointer", width: 16, height: 16 }} />
+                <div style={{ fontSize: 14, fontWeight: 600, color: t.written ? "#999" : "#1a1a1a", lineHeight: 1.45, textDecoration: t.written ? "line-through" : "none" }}>
+                  {t.topic}
+                </div>
               </div>
-              <div style={{ fontSize: 11, color: "#999", marginTop: 4, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              <div style={{ fontSize: 11, color: "#999", marginTop: 4, marginLeft: 24, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                 {t.published_at} · {t.post_title}
               </div>
-              <div style={{ display: "flex", gap: 4, marginTop: 5 }}>
+              <div style={{ display: "flex", gap: 4, marginTop: 5, marginLeft: 24 }}>
                 {t.has_evidence && <span style={{ fontSize: 10, padding: "1px 6px", borderRadius: 8, background: "#fffbe6", color: "#d48806" }}>근거</span>}
-                {t.has_draft && <span style={{ fontSize: 10, padding: "1px 6px", borderRadius: 8, background: "#e6f7ff", color: "#1677ff" }}>초안</span>}
-                {t.is_used && <span style={{ fontSize: 10, padding: "1px 6px", borderRadius: 8, background: "#f6ffed", color: "#389e0d" }}>사용함</span>}
+                {t.has_draft && <span style={{ fontSize: 10, padding: "1px 6px", borderRadius: 8, background: "#e6f7ff", color: "#1677ff" }}>샘플</span>}
+                {t.has_my_post && <span style={{ fontSize: 10, padding: "1px 6px", borderRadius: 8, background: "#fff7e6", color: "#d46b08" }}>내 글</span>}
+                {t.written && <span style={{ fontSize: 10, padding: "1px 6px", borderRadius: 8, background: "#f6ffed", color: "#389e0d" }}>글 씀</span>}
               </div>
             </div>
           );
@@ -432,13 +550,14 @@ export default function ThreadsStudioTab() {
     </div>
   );
 
+  const selectedWritten = topics.find(x => x.id === selectedId)?.written;
   const panel = { background: "#fff", border: "1px solid #e8e8e8", borderRadius: 12, overflow: "hidden" };
 
   if (narrow) {
     return (
       <div style={{ ...panel, minHeight: "70vh" }}>
         {selectedId
-          ? <TopicWorkspace topicId={selectedId} onChanged={onChanged} onBack={() => setSelectedId(null)} />
+          ? <TopicWorkspace topicId={selectedId} onChanged={onChanged} onBack={() => setSelectedId(null)} listWritten={selectedWritten} />
           : <div style={{ height: "75vh" }}>{list}</div>}
       </div>
     );
@@ -448,7 +567,7 @@ export default function ThreadsStudioTab() {
     <div style={{ display: "flex", gap: 16, height: "calc(100vh - 190px)", minHeight: 560 }}>
       <div style={{ ...panel, width: 340, flexShrink: 0 }}>{list}</div>
       <div style={{ ...panel, flex: 1, overflowY: "auto" }}>
-        {selectedId ? <TopicWorkspace topicId={selectedId} onChanged={onChanged} /> : empty}
+        {selectedId ? <TopicWorkspace topicId={selectedId} onChanged={onChanged} listWritten={selectedWritten} /> : empty}
       </div>
     </div>
   );

@@ -427,6 +427,11 @@ async function initThreadsColumns() {
   await pool.query(`ALTER TABLE topics ADD COLUMN IF NOT EXISTS evidence_reason TEXT`);
   await pool.query(`ALTER TABLE topics ADD COLUMN IF NOT EXISTS thread_draft TEXT`);
   await pool.query(`ALTER TABLE topics ADD COLUMN IF NOT EXISTS draft_updated_at TIMESTAMP`);
+  // 원장님이 스레드 글로 썼는지 + 원장님이 쓴/고친 글
+  await pool.query(`ALTER TABLE topics ADD COLUMN IF NOT EXISTS written BOOLEAN DEFAULT FALSE`);
+  await pool.query(`ALTER TABLE topics ADD COLUMN IF NOT EXISTS written_at TIMESTAMP`);
+  await pool.query(`ALTER TABLE topics ADD COLUMN IF NOT EXISTS my_post TEXT`);
+  await pool.query(`ALTER TABLE topics ADD COLUMN IF NOT EXISTS my_post_updated_at TIMESTAMP`);
 }
 initTables().then(initThreadsColumns).catch(console.error);
 
@@ -463,7 +468,7 @@ function locateQuote(content, quote) {
 
 // ─────────────────────────────────────────────
 // GET /threads/topics — 원본 포스트가 연결된 소재 목록
-// query: q (소재·키워드·포스트 제목 검색), status (all|fresh|drafted|used), page, limit
+// query: q (소재·키워드·포스트 제목 검색), status (all|fresh|drafted|written), page, limit
 // ─────────────────────────────────────────────
 app.get('/threads/topics', async (req, res) => {
   try {
@@ -479,16 +484,18 @@ app.get('/threads/topics', async (req, res) => {
       params.push(`%${q}%`);
       pi++;
     }
-    if (status === 'fresh') conditions.push('t.is_used = FALSE AND t.thread_draft IS NULL');
-    if (status === 'drafted') conditions.push('t.thread_draft IS NOT NULL');
-    if (status === 'used') conditions.push('t.is_used = TRUE');
+    if (status === 'fresh') conditions.push('COALESCE(t.written, FALSE) = FALSE');
+    if (status === 'drafted') conditions.push('(t.thread_draft IS NOT NULL OR t.my_post IS NOT NULL)');
+    if (status === 'written') conditions.push('t.written = TRUE');
 
     const where = `WHERE ${conditions.join(' AND ')}`;
     const countResult = await pool.query(`SELECT COUNT(*) FROM topics t ${TOPIC_POST_JOIN} ${where}`, params);
     const result = await pool.query(
       `SELECT t.id, t.topic, t.related_keywords, t.is_used,
+              COALESCE(t.written, FALSE) AS written,
               (t.evidence_ko IS NOT NULL) AS has_evidence,
               (t.thread_draft IS NOT NULL) AS has_draft,
+              (t.my_post IS NOT NULL) AS has_my_post,
               p.id AS post_id, p.title_ko AS post_title, p.published_at
        FROM topics t ${TOPIC_POST_JOIN}
        ${where}
@@ -634,6 +641,47 @@ ${direction ? `\n글쓴이의 방향 메모(반영하세요): ${direction}` : ''
       [draft, t.id]
     );
     res.json({ thread_draft: draft, cached: false });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ─────────────────────────────────────────────
+// POST /threads/topics/:id/written — 스레드 글로 썼는지 체크
+// body: { written: boolean }
+// ─────────────────────────────────────────────
+app.post('/threads/topics/:id/written', async (req, res) => {
+  try {
+    const written = req.body?.written !== false;
+    const r = await pool.query(
+      `UPDATE topics SET written = $1, written_at = CASE WHEN $1 THEN NOW() ELSE NULL END
+       WHERE id = $2 RETURNING id, written, written_at`,
+      [written, req.params.id]
+    );
+    if (!r.rows.length) return res.status(404).json({ error: '소재를 찾을 수 없습니다' });
+    res.json(r.rows[0]);
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ─────────────────────────────────────────────
+// PUT /threads/topics/:id/my-post — 원장님이 쓴(고친) 스레드 글 저장
+// body: { text: string }  (빈 문자열이면 삭제)
+// ─────────────────────────────────────────────
+app.put('/threads/topics/:id/my-post', async (req, res) => {
+  try {
+    const text = typeof req.body?.text === 'string' ? req.body.text : '';
+    const value = text.trim() ? text : null;
+    const r = await pool.query(
+      `UPDATE topics SET my_post = $1, my_post_updated_at = CASE WHEN $1::text IS NULL THEN NULL ELSE NOW() END
+       WHERE id = $2 RETURNING id, my_post, my_post_updated_at`,
+      [value, req.params.id]
+    );
+    if (!r.rows.length) return res.status(404).json({ error: '소재를 찾을 수 없습니다' });
+    res.json(r.rows[0]);
   } catch (e) {
     console.error(e);
     res.status(500).json({ error: e.message });

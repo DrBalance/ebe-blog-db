@@ -105,8 +105,10 @@ npm run build
 - `analyze_topics.py`가 저장한 소재(topics.post_id)를 원본 포스트와 바로 연결해서 보여줍니다.
 - 소재를 처음 열 때 Claude가 본문에서 근거 문장을 찾아 `topics.evidence_ko / evidence_reason`에 저장합니다 (다음부터는 저장된 값 사용).
 - "샘플 스레드글 쓰기"를 누르면 `topics.thread_draft`에 초안을 저장합니다. 방향 메모를 넣고 다시 쓸 수 있습니다.
+- 소재 옆 체크박스로 "스레드 글로 씀"을 표시합니다 (`topics.written`, `written_at`). 유튜브 칸반의 `is_used`와는 별개입니다.
+- "내가 쓴 글"에 원장님이 고쳐 쓴 글을 저장합니다 (`topics.my_post`, `my_post_updated_at`).
 - 필요한 컬럼은 백엔드 시작 시 `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`로 자동 추가됩니다.
-- API: `GET /threads/topics`, `GET /threads/topics/:id`, `POST /threads/topics/:id/evidence`, `POST /threads/topics/:id/draft`
+- API: `GET /threads/topics`, `GET /threads/topics/:id`, `POST /threads/topics/:id/evidence`, `POST /threads/topics/:id/draft`, `POST /threads/topics/:id/written`, `PUT /threads/topics/:id/my-post`
 
 ---
 
