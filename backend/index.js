@@ -40,7 +40,7 @@ async function initTables() {
     )
   `);
 }
-initTables().catch(console.error);
+// initTables() 는 아래 '스레드 소재 작업실' 영역에서 컬럼 추가와 함께 실행됨
 
 
 // ─────────────────────────────────────────────
@@ -408,6 +408,232 @@ app.post('/chat', async (req, res) => {
       messages,
     });
     res.json({ content: response.content[0].text });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+
+// ═════════════════════════════════════════════
+// 스레드 소재 작업실
+// 소재(주제문) → 원본 포스트 → 근거 부분 → 샘플 스레드글
+// ═════════════════════════════════════════════
+const AI_MODEL = 'claude-sonnet-4-6';
+
+async function initThreadsColumns() {
+  await pool.query(`ALTER TABLE topics ADD COLUMN IF NOT EXISTS post_id INTEGER`);
+  await pool.query(`ALTER TABLE topics ADD COLUMN IF NOT EXISTS evidence_ko TEXT`);
+  await pool.query(`ALTER TABLE topics ADD COLUMN IF NOT EXISTS evidence_reason TEXT`);
+  await pool.query(`ALTER TABLE topics ADD COLUMN IF NOT EXISTS thread_draft TEXT`);
+  await pool.query(`ALTER TABLE topics ADD COLUMN IF NOT EXISTS draft_updated_at TIMESTAMP`);
+}
+initTables().then(initThreadsColumns).catch(console.error);
+
+// topics.post_id 는 INTEGER, posts.id 는 TEXT → 텍스트로 맞춰서 조인
+const TOPIC_POST_JOIN = `JOIN posts p ON p.id = t.post_id::text`;
+
+function parseJsonLoose(text) {
+  const raw = text.trim().replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/```\s*$/i, '');
+  try { return JSON.parse(raw); } catch {}
+  const m = raw.match(/\{[\s\S]*\}/);
+  if (!m) throw new Error('AI 응답에서 JSON을 찾을 수 없습니다');
+  return JSON.parse(m[0]);
+}
+
+// AI가 돌려준 인용문을 본문 속 실제 문장으로 맞춤 (공백 차이 허용)
+function locateQuote(content, quote) {
+  if (!content || !quote) return null;
+  const q = quote.trim().replace(/^["'“”‘’「」]+|["'“”‘’「」]+$/g, '');
+  if (!q) return null;
+  if (content.includes(q)) return q;
+  // 공백 무시 매칭
+  const esc = q.replace(/\s+/g, '').split('').map(c => c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  try {
+    const re = new RegExp(esc.join('\\s*'));
+    const m = content.match(re);
+    if (m) return m[0];
+  } catch {}
+  // 앞부분 20자로 시작 위치를 찾고 원래 길이만큼 잘라냄
+  const head = q.slice(0, 20);
+  const idx = content.indexOf(head);
+  if (idx >= 0) return content.slice(idx, idx + q.length);
+  return null;
+}
+
+// ─────────────────────────────────────────────
+// GET /threads/topics — 원본 포스트가 연결된 소재 목록
+// query: q (소재·키워드·포스트 제목 검색), status (all|fresh|drafted|used), page, limit
+// ─────────────────────────────────────────────
+app.get('/threads/topics', async (req, res) => {
+  try {
+    const { q, status = 'all', page = 1, limit = 30 } = req.query;
+    const lim = Math.min(parseInt(limit) || 30, 100);
+    const offset = (Math.max(parseInt(page) || 1, 1) - 1) * lim;
+    const conditions = ['t.post_id IS NOT NULL'];
+    const params = [];
+    let pi = 1;
+
+    if (q) {
+      conditions.push(`(t.topic ILIKE $${pi} OR t.related_keywords::text ILIKE $${pi} OR p.title_ko ILIKE $${pi})`);
+      params.push(`%${q}%`);
+      pi++;
+    }
+    if (status === 'fresh') conditions.push('t.is_used = FALSE AND t.thread_draft IS NULL');
+    if (status === 'drafted') conditions.push('t.thread_draft IS NOT NULL');
+    if (status === 'used') conditions.push('t.is_used = TRUE');
+
+    const where = `WHERE ${conditions.join(' AND ')}`;
+    const countResult = await pool.query(`SELECT COUNT(*) FROM topics t ${TOPIC_POST_JOIN} ${where}`, params);
+    const result = await pool.query(
+      `SELECT t.id, t.topic, t.related_keywords, t.is_used,
+              (t.evidence_ko IS NOT NULL) AS has_evidence,
+              (t.thread_draft IS NOT NULL) AS has_draft,
+              p.id AS post_id, p.title_ko AS post_title, p.published_at
+       FROM topics t ${TOPIC_POST_JOIN}
+       ${where}
+       ORDER BY p.published_at DESC, t.id
+       LIMIT $${pi} OFFSET $${pi + 1}`,
+      [...params, lim, offset]
+    );
+    res.json({ total: parseInt(countResult.rows[0].count), topics: result.rows });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ─────────────────────────────────────────────
+// GET /threads/topics/:id — 소재 + 원본 포스트 전문 + 박사 답변
+// ─────────────────────────────────────────────
+app.get('/threads/topics/:id', async (req, res) => {
+  try {
+    const r = await pool.query(
+      `SELECT t.*, p.id AS post_id, p.url, p.title_ko, p.title_ja, p.content_ko, p.content_ja,
+              p.published_at, p.category
+       FROM topics t ${TOPIC_POST_JOIN}
+       WHERE t.id = $1`,
+      [req.params.id]
+    );
+    if (!r.rows.length) return res.status(404).json({ error: '소재를 찾을 수 없습니다' });
+    const row = r.rows[0];
+    const doctor = await pool.query(
+      `SELECT id, author, content_ko, content_ja, posted_at FROM comments
+       WHERE post_id = $1 AND is_doctor_reply = TRUE ORDER BY comment_no`,
+      [row.post_id]
+    );
+    res.json({ topic: row, doctor_replies: doctor.rows });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ─────────────────────────────────────────────
+// POST /threads/topics/:id/evidence — 이 소재를 뽑은 근거 부분 찾기
+// body: { force?: boolean }  (저장된 결과가 있으면 그대로 돌려줌)
+// ─────────────────────────────────────────────
+app.post('/threads/topics/:id/evidence', async (req, res) => {
+  try {
+    const r = await pool.query(
+      `SELECT t.id, t.topic, t.evidence_ko, t.evidence_reason, p.title_ko, p.content_ko
+       FROM topics t ${TOPIC_POST_JOIN} WHERE t.id = $1`,
+      [req.params.id]
+    );
+    if (!r.rows.length) return res.status(404).json({ error: '소재를 찾을 수 없습니다' });
+    const t = r.rows[0];
+    if (t.evidence_ko && !req.body?.force) {
+      return res.json({ evidence_ko: t.evidence_ko, evidence_reason: t.evidence_reason, cached: true });
+    }
+    const content = (t.content_ko || '').slice(0, 12000);
+    if (!content.trim()) return res.status(400).json({ error: '포스트 본문이 비어 있습니다' });
+
+    const message = await anthropic.messages.create({
+      model: AI_MODEL,
+      max_tokens: 1024,
+      messages: [{
+        role: 'user',
+        content: `아래는 당질제한 의사 에베 코지 블로그 포스트(한국어 번역)와, 이 포스트에서 뽑은 콘텐츠 소재입니다.
+이 소재의 근거가 된 본문 부분을 찾아주세요.
+
+규칙:
+- "quote"에는 본문에서 그대로 복사한 연속된 문장 1~4개를 넣으세요. 한 글자도 바꾸거나 요약하지 마세요.
+- "reason"에는 이 부분이 왜 흥미로운 소재가 되는지 한국어 1~2문장으로 쓰세요.
+- 순수 JSON만 출력: {"quote":"...","reason":"..."}
+
+소재: ${t.topic}
+포스트 제목: ${t.title_ko}
+본문:
+${content}`,
+      }],
+    });
+
+    const parsed = parseJsonLoose(message.content[0].text);
+    const located = locateQuote(t.content_ko, parsed.quote) || (parsed.quote || '').trim();
+    if (!located) throw new Error('근거 부분을 찾지 못했습니다');
+
+    await pool.query(
+      `UPDATE topics SET evidence_ko = $1, evidence_reason = $2 WHERE id = $3`,
+      [located, parsed.reason || '', t.id]
+    );
+    res.json({ evidence_ko: located, evidence_reason: parsed.reason || '', cached: false });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ─────────────────────────────────────────────
+// POST /threads/topics/:id/draft — 샘플 스레드글 작성
+// body: { force?: boolean, direction?: string }  direction = 원장님이 주는 방향 메모
+// ─────────────────────────────────────────────
+app.post('/threads/topics/:id/draft', async (req, res) => {
+  try {
+    const { force, direction } = req.body || {};
+    const r = await pool.query(
+      `SELECT t.id, t.topic, t.evidence_ko, t.evidence_reason, t.thread_draft,
+              p.title_ko, p.content_ko
+       FROM topics t ${TOPIC_POST_JOIN} WHERE t.id = $1`,
+      [req.params.id]
+    );
+    if (!r.rows.length) return res.status(404).json({ error: '소재를 찾을 수 없습니다' });
+    const t = r.rows[0];
+    if (t.thread_draft && !force && !direction) {
+      return res.json({ thread_draft: t.thread_draft, cached: true });
+    }
+
+    const message = await anthropic.messages.create({
+      model: AI_MODEL,
+      max_tokens: 1500,
+      system: `당신은 한국어 스레드(Threads) 글을 쓰는 작가입니다. 글쓴이는 당질제한을 오래 공부한 한의사이고, 일본의 당질제한 의사 에베 코지 선생의 블로그를 참고합니다.
+
+스레드 글 원칙:
+- 텐션이 가장 중요합니다. 첫 줄에서 독자가 멈추게 만드세요: 상식을 뒤집는 사실, 구체적인 숫자, 독자가 겪는 장면, 질문 중 하나로 시작합니다.
+- 첫 줄 다음부터는 긴장을 풀지 말고 한 줄씩 끌고 가서, 마지막에 생각이 남는 한 문장으로 끝냅니다.
+- 공백 포함 500자 이내. 짧은 문장, 줄바꿈을 자주. 해시태그·이모지 남발 금지(쓰더라도 0~1개).
+- 근거로 주어진 내용 밖의 사실이나 수치를 지어내지 마세요. 에베 선생의 견해를 쓸 때는 "에베 코지 선생은 ~라고 말합니다"처럼 출처를 밝힙니다.
+- 진단이나 치료를 단정하지 말고, 일반 정보로 씁니다.
+- 말투는 차분하고 단단한 1인칭 존댓말 또는 평어 중 자연스러운 쪽을 고르되 한 글 안에서는 통일합니다.
+- 글 본문만 출력하세요. 제목, 설명, 따옴표 없이.`,
+      messages: [{
+        role: 'user',
+        content: `소재: ${t.topic}
+${t.evidence_ko ? `\n근거 부분(포스트 본문 인용):\n${t.evidence_ko}\n` : ''}${t.evidence_reason ? `\n이 소재가 흥미로운 이유: ${t.evidence_reason}\n` : ''}
+포스트 제목: ${t.title_ko}
+포스트 본문(참고용 앞부분):
+${(t.content_ko || '').slice(0, 4000)}
+${direction ? `\n글쓴이의 방향 메모(반영하세요): ${direction}` : ''}
+
+이 소재로 샘플 스레드글 하나를 써주세요.`,
+      }],
+    });
+
+    const draft = message.content[0].text.trim();
+    await pool.query(
+      `UPDATE topics SET thread_draft = $1, draft_updated_at = NOW() WHERE id = $2`,
+      [draft, t.id]
+    );
+    res.json({ thread_draft: draft, cached: false });
   } catch (e) {
     console.error(e);
     res.status(500).json({ error: e.message });

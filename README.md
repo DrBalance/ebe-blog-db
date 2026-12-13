@@ -99,6 +99,14 @@ npm run build
 | 원문/번역 토글 | 포스트 상세에서 일본어 원문 표시 |
 | 댓글 표시 | 박사 답변 파란색 하이라이트 |
 | 페이지네이션 | 20개씩 |
+| 🧵 스레드 소재 | 소재 → 원본 포스트 → 소재를 뽑은 부분(형광펜) → 샘플 스레드글(500자) |
+
+### 🧵 스레드 소재 탭
+- `analyze_topics.py`가 저장한 소재(topics.post_id)를 원본 포스트와 바로 연결해서 보여줍니다.
+- 소재를 처음 열 때 Claude가 본문에서 근거 문장을 찾아 `topics.evidence_ko / evidence_reason`에 저장합니다 (다음부터는 저장된 값 사용).
+- "샘플 스레드글 쓰기"를 누르면 `topics.thread_draft`에 초안을 저장합니다. 방향 메모를 넣고 다시 쓸 수 있습니다.
+- 필요한 컬럼은 백엔드 시작 시 `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`로 자동 추가됩니다.
+- API: `GET /threads/topics`, `GET /threads/topics/:id`, `POST /threads/topics/:id/evidence`, `POST /threads/topics/:id/draft`
 
 ---
 

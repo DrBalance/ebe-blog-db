@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from "react";
+import ThreadsStudioTab from "./ThreadsStudio.jsx";
 
 const API = import.meta.env.VITE_API_URL || "http://localhost:3000";
 
@@ -1110,7 +1111,7 @@ function KanbanBoard({ externalCards, onExternalCardsConsumed }) {
 
 // ─── 메인 App ───────────────────────────────────
 export default function App() {
-  const [tab, setTab] = useState("search");
+  const [tab, setTab] = useState("threads");
   const [pendingKanbanCards, setPendingKanbanCards] = useState([]);
 
   const handleAddToKanban = (cards) => {
@@ -1126,8 +1127,9 @@ export default function App() {
           <h1 style={{ fontSize: 22, fontWeight: 700, margin: 0 }}>ドクター江部 당질제한 아카이브</h1>
           <div style={{ fontSize: 13, color: "#8899bb", marginTop: 4 }}>2007–2026 · 전체 포스트 검색 · 원문/번역 병기</div>
 
-          <div style={{ display: "flex", gap: 4, marginTop: 16 }}>
+          <div style={{ display: "flex", gap: 4, marginTop: 16, flexWrap: "wrap" }}>
             {[
+              { key: "threads", label: "🧵 스레드 소재" },
               { key: "search", label: "🔍 검색" },
               { key: "mining", label: "💡 소재발굴" },
               { key: "kanban", label: "📌 칸반보드" },
@@ -1146,6 +1148,7 @@ export default function App() {
       </div>
 
       <div style={{ maxWidth: 1200, margin: "0 auto", padding: "24px 20px" }}>
+        {tab === "threads" && <ThreadsStudioTab />}
         {tab === "search" && <SearchTab />}
         {tab === "mining" && <ContentMiningTab onAddToKanban={handleAddToKanban} />}
         {tab === "kanban" && (
