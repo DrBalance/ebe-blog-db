@@ -107,8 +107,10 @@ npm run build
 - "샘플 스레드글 쓰기"를 누르면 `topics.thread_draft`에 초안을 저장합니다. 방향 메모를 넣고 다시 쓸 수 있습니다.
 - 소재 옆 체크박스로 "스레드 글로 씀"을 표시합니다 (`topics.written`, `written_at`). 유튜브 칸반의 `is_used`와는 별개입니다.
 - "내가 쓴 글"에 원장님이 고쳐 쓴 글을 저장합니다 (`topics.my_post`, `my_post_updated_at`).
+- "코멘트 받기"를 누르면 Claude가 원장님 글에 코멘트와 수정본을 주고 저장합니다 (`topics.feedback_comment`, `feedback_revised`, `feedback_at`).
+- 마지막 "최종 스크립트" 칸은 `topics.final_post`, `final_post_updated_at`에 저장됩니다.
 - 필요한 컬럼은 백엔드 시작 시 `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`로 자동 추가됩니다.
-- API: `GET /threads/topics`, `GET /threads/topics/:id`, `POST /threads/topics/:id/evidence`, `POST /threads/topics/:id/draft`, `POST /threads/topics/:id/written`, `PUT /threads/topics/:id/my-post`
+- API: `GET /threads/topics`, `GET /threads/topics/:id`, `POST /threads/topics/:id/evidence`, `POST /threads/topics/:id/draft`, `POST /threads/topics/:id/written`, `PUT /threads/topics/:id/my-post`, `POST /threads/topics/:id/feedback`, `PUT /threads/topics/:id/final`
 
 ---
 

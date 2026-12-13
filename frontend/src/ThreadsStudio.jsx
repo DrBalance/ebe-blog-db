@@ -111,6 +111,15 @@ function TopicWorkspace({ topicId, onChanged, onBack, listWritten }) {
   const [savedAt, setSavedAt] = useState(null);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState("");
+  const [feedback, setFeedback] = useState(null); // { comment, revised, at }
+  const [feedbackLoading, setFeedbackLoading] = useState(false);
+  const [feedbackError, setFeedbackError] = useState("");
+  const [finalPost, setFinalPost] = useState("");
+  const [savedFinal, setSavedFinal] = useState("");
+  const [finalSavedAt, setFinalSavedAt] = useState(null);
+  const [finalSaving, setFinalSaving] = useState(false);
+  const [finalError, setFinalError] = useState("");
+  const [revisedCopied, setRevisedCopied] = useState(false);
   const markRef = useRef(null);
 
   const findEvidence = useCallback(async (force = false) => {
@@ -140,6 +149,12 @@ function TopicWorkspace({ topicId, onChanged, onBack, listWritten }) {
     setSavedPost("");
     setSavedAt(null);
     setSaveError("");
+    setFeedback(null);
+    setFeedbackError("");
+    setFinalPost("");
+    setSavedFinal("");
+    setFinalSavedAt(null);
+    setFinalError("");
     fetch(`${API}/threads/topics/${topicId}`)
       .then(r => r.json())
       .then(d => {
@@ -149,6 +164,8 @@ function TopicWorkspace({ topicId, onChanged, onBack, listWritten }) {
         const t = d.topic;
         if (t?.thread_draft) setDraft(t.thread_draft);
         if (t?.my_post) { setMyPost(t.my_post); setSavedPost(t.my_post); setSavedAt(t.my_post_updated_at); }
+        if (t?.feedback_comment || t?.feedback_revised) setFeedback({ comment: t.feedback_comment, revised: t.feedback_revised, at: t.feedback_at });
+        if (t?.final_post) { setFinalPost(t.final_post); setSavedFinal(t.final_post); setFinalSavedAt(t.final_post_updated_at); }
         if (t?.evidence_ko) setEvidence({ quote: t.evidence_ko, reason: t.evidence_reason });
         else if (t) findEvidence(false); // 근거가 없으면 바로 찾기
       })
@@ -223,6 +240,48 @@ function TopicWorkspace({ topicId, onChanged, onBack, listWritten }) {
       setSaveError(e.message);
     }
     setSaving(false);
+  };
+
+  const requestFeedback = async () => {
+    if (!myPost.trim()) return;
+    setFeedbackLoading(true);
+    setFeedbackError("");
+    try {
+      const d = await postJson(`${API}/threads/topics/${topicId}/feedback`, { text: myPost });
+      setFeedback({ comment: d.feedback_comment, revised: d.feedback_revised, at: d.feedback_at });
+      setSavedPost(d.my_post || "");
+      setSavedAt(d.my_post_updated_at);
+      onChanged?.();
+    } catch (e) {
+      setFeedbackError(e.message);
+    }
+    setFeedbackLoading(false);
+  };
+
+  const saveFinal = async () => {
+    setFinalSaving(true);
+    setFinalError("");
+    try {
+      const r = await fetch(`${API}/threads/topics/${topicId}/final`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: finalPost }),
+      });
+      const d = await r.json();
+      if (!r.ok || d.error) throw new Error(d.error || "저장 실패");
+      setSavedFinal(d.final_post || "");
+      setFinalSavedAt(d.final_post_updated_at);
+      onChanged?.();
+    } catch (e) {
+      setFinalError(e.message);
+    }
+    setFinalSaving(false);
+  };
+
+  const pullIntoFinal = (text) => {
+    if (!text) return;
+    if (finalPost.trim() && finalPost !== text && !window.confirm("최종 스크립트 칸의 글을 바꿀까요?")) return;
+    setFinalPost(text);
   };
 
   if (loading) return <div style={{ padding: 60, textAlign: "center", color: "#aaa" }}>불러오는 중...</div>;
@@ -385,7 +444,7 @@ function TopicWorkspace({ topicId, onChanged, onBack, listWritten }) {
           value={myPost}
           onChange={e => setMyPost(e.target.value)}
           rows={10}
-          placeholder="원장님 생각을 담아 완성한 스레드 글을 여기에 적고 저장하세요."
+          placeholder="원장님 생각을 담아 글을 써 보세요. 코멘트 받기를 누르면 아래에 코멘트와 수정본이 나옵니다."
           style={{
             width: "100%", boxSizing: "border-box", padding: "14px 16px", borderRadius: 10,
             border: `1px solid ${[...myPost].length > THREADS_LIMIT ? "#ff7875" : "#ddd"}`, fontSize: 15, lineHeight: 1.75,
@@ -400,16 +459,110 @@ function TopicWorkspace({ topicId, onChanged, onBack, listWritten }) {
               : savedAt ? ` · ${fmtTime(savedAt)} 저장됨` : ""}
           </span>
           <span style={{ marginLeft: "auto", display: "flex", gap: 6 }}>
-            {!t.written && savedPost && (
-              <button onClick={toggleWritten} style={btn("#fff", "#389e0d")}>글 씀으로 체크</button>
-            )}
             <button onClick={saveMyPost} disabled={saving || myPost === savedPost}
-              style={btn("#1a2340", "#fff", saving || myPost === savedPost)}>
+              style={btn("#fff", "#333", saving || myPost === savedPost)}>
               {saving ? "저장 중..." : "저장"}
+            </button>
+            <button onClick={requestFeedback} disabled={feedbackLoading || !myPost.trim()}
+              style={btn("#722ed1", "#fff", feedbackLoading || !myPost.trim())}>
+              {feedbackLoading ? "코멘트 쓰는 중..." : feedback ? "💬 다시 코멘트 받기" : "💬 코멘트 받기"}
             </button>
           </span>
         </div>
         {saveError && <div style={{ fontSize: 13, color: "#d4380d", marginTop: 6 }}>저장하지 못했습니다: {saveError}</div>}
+        {feedbackError && <div style={{ fontSize: 13, color: "#d4380d", marginTop: 6 }}>코멘트를 받지 못했습니다: {feedbackError}</div>}
+      </div>
+
+      {/* ⑤ Claude 코멘트 + 수정본 */}
+      {(feedback || feedbackLoading) && (
+        <div style={{ marginTop: 26 }}>
+          <SectionTitle num="5" right={feedback?.at && (
+            <span style={{ fontSize: 12, color: "#999" }}>{fmtTime(feedback.at)}</span>
+          )}>Claude 코멘트와 수정본</SectionTitle>
+          {feedbackLoading && <div style={{ fontSize: 13, color: "#999", padding: "10px 0" }}>원장님 글을 읽고 코멘트를 쓰는 중...</div>}
+          {feedback && !feedbackLoading && (
+            <>
+              {feedback.comment && (
+                <div style={{
+                  background: "#f9f0ff", border: "1px solid #d3adf7", borderRadius: 10,
+                  padding: "12px 16px", fontSize: 14, lineHeight: 1.8, color: "#333", whiteSpace: "pre-wrap", marginBottom: 12,
+                }}>
+                  {feedback.comment}
+                </div>
+              )}
+              {feedback.revised && (
+                <>
+                  <div style={{ fontSize: 13, fontWeight: 600, color: "#555", marginBottom: 6 }}>수정한 버전</div>
+                  <div style={{
+                    background: "#fff", border: "1px solid #eee", borderRadius: 10, padding: "14px 16px",
+                    fontSize: 15, lineHeight: 1.75, color: "#222", whiteSpace: "pre-wrap",
+                  }}>
+                    {feedback.revised}
+                  </div>
+                  <div style={{ display: "flex", gap: 6, alignItems: "center", marginTop: 8 }}>
+                    <span style={{ fontSize: 12, color: [...feedback.revised].length > THREADS_LIMIT ? "#d4380d" : "#888" }}>
+                      {[...feedback.revised].length} / {THREADS_LIMIT}자
+                    </span>
+                    <span style={{ marginLeft: "auto", display: "flex", gap: 6 }}>
+                      <button onClick={async () => {
+                        try { await navigator.clipboard.writeText(feedback.revised); setRevisedCopied(true); setTimeout(() => setRevisedCopied(false), 1500); }
+                        catch { alert("복사하지 못했습니다."); }
+                      }} style={btn("#fff", "#555")}>{revisedCopied ? "복사됨" : "복사"}</button>
+                      <button onClick={() => pullIntoFinal(feedback.revised)} style={btn("#fff", "#1a2340")}>최종 칸으로 가져오기 ↓</button>
+                    </span>
+                  </div>
+                </>
+              )}
+            </>
+          )}
+        </div>
+      )}
+
+      {/* ⑥ 최종 스크립트 */}
+      <div style={{ marginTop: 26 }}>
+        <SectionTitle num={feedback || feedbackLoading ? "6" : "5"} right={
+          <span style={{ display: "flex", gap: 6 }}>
+            {myPost.trim() && (
+              <button onClick={() => pullIntoFinal(myPost)} style={{ ...btn("#fff", "#555"), padding: "4px 10px", fontSize: 12 }}>내 글 가져오기</button>
+            )}
+            {feedback?.revised && (
+              <button onClick={() => pullIntoFinal(feedback.revised)} style={{ ...btn("#fff", "#555"), padding: "4px 10px", fontSize: 12 }}>수정본 가져오기</button>
+            )}
+          </span>
+        }>최종 스크립트</SectionTitle>
+        <textarea
+          value={finalPost}
+          onChange={e => setFinalPost(e.target.value)}
+          rows={10}
+          placeholder="스레드에 올릴 최종 글을 여기서 완성하고 저장하세요."
+          style={{
+            width: "100%", boxSizing: "border-box", padding: "14px 16px", borderRadius: 10,
+            border: `2px solid ${[...finalPost].length > THREADS_LIMIT ? "#ff7875" : "#1a2340"}`, fontSize: 15, lineHeight: 1.75,
+            fontFamily: "inherit", resize: "vertical", outline: "none", background: "#fff",
+          }}
+        />
+        <div style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 8, flexWrap: "wrap" }}>
+          <span style={{ fontSize: 12, color: [...finalPost].length > THREADS_LIMIT ? "#d4380d" : "#888" }}>
+            {[...finalPost].length} / {THREADS_LIMIT}자
+            {finalPost !== savedFinal
+              ? " · 저장 안 됨"
+              : finalSavedAt ? ` · ${fmtTime(finalSavedAt)} 저장됨` : ""}
+          </span>
+          <span style={{ marginLeft: "auto", display: "flex", gap: 6 }}>
+            {!t.written && savedFinal && (
+              <button onClick={toggleWritten} style={btn("#fff", "#389e0d")}>글 씀으로 체크</button>
+            )}
+            <button onClick={async () => {
+              try { await navigator.clipboard.writeText(finalPost); alert("최종 스크립트를 복사했습니다."); }
+              catch { alert("복사하지 못했습니다."); }
+            }} disabled={!finalPost.trim()} style={btn("#fff", "#555", !finalPost.trim())}>복사</button>
+            <button onClick={saveFinal} disabled={finalSaving || finalPost === savedFinal}
+              style={btn("#1a2340", "#fff", finalSaving || finalPost === savedFinal)}>
+              {finalSaving ? "저장 중..." : "최종 저장"}
+            </button>
+          </span>
+        </div>
+        {finalError && <div style={{ fontSize: 13, color: "#d4380d", marginTop: 6 }}>저장하지 못했습니다: {finalError}</div>}
       </div>
     </div>
   );
@@ -523,6 +676,7 @@ export default function ThreadsStudioTab() {
                 {t.has_evidence && <span style={{ fontSize: 10, padding: "1px 6px", borderRadius: 8, background: "#fffbe6", color: "#d48806" }}>근거</span>}
                 {t.has_draft && <span style={{ fontSize: 10, padding: "1px 6px", borderRadius: 8, background: "#e6f7ff", color: "#1677ff" }}>샘플</span>}
                 {t.has_my_post && <span style={{ fontSize: 10, padding: "1px 6px", borderRadius: 8, background: "#fff7e6", color: "#d46b08" }}>내 글</span>}
+                {t.has_final && <span style={{ fontSize: 10, padding: "1px 6px", borderRadius: 8, background: "#1a2340", color: "#fff" }}>최종</span>}
                 {t.written && <span style={{ fontSize: 10, padding: "1px 6px", borderRadius: 8, background: "#f6ffed", color: "#389e0d" }}>글 씀</span>}
               </div>
             </div>

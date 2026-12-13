@@ -432,6 +432,12 @@ async function initThreadsColumns() {
   await pool.query(`ALTER TABLE topics ADD COLUMN IF NOT EXISTS written_at TIMESTAMP`);
   await pool.query(`ALTER TABLE topics ADD COLUMN IF NOT EXISTS my_post TEXT`);
   await pool.query(`ALTER TABLE topics ADD COLUMN IF NOT EXISTS my_post_updated_at TIMESTAMP`);
+  // 원장님 글에 대한 Claude 코멘트·수정본, 최종 스크립트
+  await pool.query(`ALTER TABLE topics ADD COLUMN IF NOT EXISTS feedback_comment TEXT`);
+  await pool.query(`ALTER TABLE topics ADD COLUMN IF NOT EXISTS feedback_revised TEXT`);
+  await pool.query(`ALTER TABLE topics ADD COLUMN IF NOT EXISTS feedback_at TIMESTAMP`);
+  await pool.query(`ALTER TABLE topics ADD COLUMN IF NOT EXISTS final_post TEXT`);
+  await pool.query(`ALTER TABLE topics ADD COLUMN IF NOT EXISTS final_post_updated_at TIMESTAMP`);
 }
 initTables().then(initThreadsColumns).catch(console.error);
 
@@ -485,7 +491,7 @@ app.get('/threads/topics', async (req, res) => {
       pi++;
     }
     if (status === 'fresh') conditions.push('COALESCE(t.written, FALSE) = FALSE');
-    if (status === 'drafted') conditions.push('(t.thread_draft IS NOT NULL OR t.my_post IS NOT NULL)');
+    if (status === 'drafted') conditions.push('(t.thread_draft IS NOT NULL OR t.my_post IS NOT NULL OR t.final_post IS NOT NULL)');
     if (status === 'written') conditions.push('t.written = TRUE');
 
     const where = `WHERE ${conditions.join(' AND ')}`;
@@ -496,6 +502,7 @@ app.get('/threads/topics', async (req, res) => {
               (t.evidence_ko IS NOT NULL) AS has_evidence,
               (t.thread_draft IS NOT NULL) AS has_draft,
               (t.my_post IS NOT NULL) AS has_my_post,
+              (t.final_post IS NOT NULL) AS has_final,
               p.id AS post_id, p.title_ko AS post_title, p.published_at
        FROM topics t ${TOPIC_POST_JOIN}
        ${where}
@@ -678,6 +685,90 @@ app.put('/threads/topics/:id/my-post', async (req, res) => {
     const r = await pool.query(
       `UPDATE topics SET my_post = $1, my_post_updated_at = CASE WHEN $1::text IS NULL THEN NULL ELSE NOW() END
        WHERE id = $2 RETURNING id, my_post, my_post_updated_at`,
+      [value, req.params.id]
+    );
+    if (!r.rows.length) return res.status(404).json({ error: '소재를 찾을 수 없습니다' });
+    res.json(r.rows[0]);
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ─────────────────────────────────────────────
+// POST /threads/topics/:id/feedback — 원장님 글에 대한 코멘트 + 수정본
+// body: { text: string }  (보낸 글은 my_post 로도 저장)
+// ─────────────────────────────────────────────
+app.post('/threads/topics/:id/feedback', async (req, res) => {
+  try {
+    const text = typeof req.body?.text === 'string' ? req.body.text : '';
+    if (!text.trim()) return res.status(400).json({ error: '코멘트를 받을 글이 비어 있습니다' });
+
+    const r = await pool.query(
+      `SELECT t.id, t.topic, t.evidence_ko, p.title_ko, p.content_ko
+       FROM topics t ${TOPIC_POST_JOIN} WHERE t.id = $1`,
+      [req.params.id]
+    );
+    if (!r.rows.length) return res.status(404).json({ error: '소재를 찾을 수 없습니다' });
+    const t = r.rows[0];
+
+    const message = await anthropic.messages.create({
+      model: AI_MODEL,
+      max_tokens: 2000,
+      system: `당신은 한국어 스레드(Threads) 글을 함께 다듬는 편집자입니다. 글쓴이는 당질제한을 오래 공부한 한의사이고, 일본의 당질제한 의사 에베 코지 선생의 블로그를 참고해 글을 씁니다.
+
+글쓴이는 글의 텐션을 가장 중요하게 여깁니다. 같은 내용도 텐션이 있어야 독자가 빠져든다고 생각합니다.
+
+할 일:
+1. comment: 글쓴이의 글에 대한 코멘트를 한국어 존댓말로 3~5개 항목으로 씁니다. 각 항목은 "- "로 시작하는 한두 문장입니다.
+   - 첫 줄이 독자를 멈추게 하는지, 중간에 긴장이 풀리는 곳은 어디인지, 마지막 문장이 생각을 남기는지 봅니다.
+   - 근거(에베 선생 블로그 내용)와 어긋나거나 과장된 표현, 진단·치료를 단정하는 표현이 있으면 짚습니다.
+   - 잘된 점도 한 가지는 구체적으로 말합니다.
+2. revised: 코멘트를 반영해 고친 글. 글쓴이의 생각, 경험, 말투, 주장은 그대로 살리고, 표현과 흐름만 다듬습니다. 공백 포함 500자 이내. 근거 밖의 사실이나 수치를 새로 만들지 않습니다.
+
+순수 JSON만 출력: {"comment":"...","revised":"..."}`,
+      messages: [{
+        role: 'user',
+        content: `소재: ${t.topic}
+${t.evidence_ko ? `\n근거 부분(포스트 본문 인용):\n${t.evidence_ko}\n` : ''}
+포스트 제목: ${t.title_ko}
+포스트 본문(참고용 앞부분):
+${(t.content_ko || '').slice(0, 3000)}
+
+글쓴이가 쓴 글:
+${text}`,
+      }],
+    });
+
+    const parsed = parseJsonLoose(message.content[0].text);
+    const comment = String(parsed.comment || '').trim();
+    const revised = String(parsed.revised || '').trim();
+    if (!comment && !revised) throw new Error('코멘트를 받지 못했습니다');
+
+    const saved = await pool.query(
+      `UPDATE topics SET my_post = $1, my_post_updated_at = NOW(),
+              feedback_comment = $2, feedback_revised = $3, feedback_at = NOW()
+       WHERE id = $4 RETURNING my_post, my_post_updated_at, feedback_comment, feedback_revised, feedback_at`,
+      [text, comment, revised, t.id]
+    );
+    res.json(saved.rows[0]);
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ─────────────────────────────────────────────
+// PUT /threads/topics/:id/final — 최종 스크립트 저장
+// body: { text: string }  (빈 문자열이면 삭제)
+// ─────────────────────────────────────────────
+app.put('/threads/topics/:id/final', async (req, res) => {
+  try {
+    const text = typeof req.body?.text === 'string' ? req.body.text : '';
+    const value = text.trim() ? text : null;
+    const r = await pool.query(
+      `UPDATE topics SET final_post = $1, final_post_updated_at = CASE WHEN $1::text IS NULL THEN NULL ELSE NOW() END
+       WHERE id = $2 RETURNING id, final_post, final_post_updated_at`,
       [value, req.params.id]
     );
     if (!r.rows.length) return res.status(404).json({ error: '소재를 찾을 수 없습니다' });
